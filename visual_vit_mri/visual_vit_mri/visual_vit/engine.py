@@ -1,0 +1,177 @@
+"""Training, prediction, metrics and the resumable experiment Runner."""
+import math
+import os
+import time
+import numpy as np
+import pandas as pd
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from dataclasses import asdict
+from sklearn import metrics as skm
+from sklearn.model_selection import train_test_split, StratifiedKFold
+
+from .config import CFG, CLASSES, C, NOTUMOR, RT
+from .augment import znorm, gpu_augment, CORRUPTIONS
+from .imbalance import build_loss, subsample
+from .models import build_model
+from . import data as datamod
+
+
+def set_seed(s):
+    import random
+    random.seed(s); np.random.seed(s); torch.manual_seed(s); torch.cuda.manual_seed_all(s)
+
+
+# ----------------------------------------------------------------------------- inference
+@torch.no_grad()
+def predict(model, X, bs=64, corrupt=None):
+    """X uint8 (N,S,S) tensor -> softmax probabilities (N,C) as numpy."""
+    model.eval(); out = []
+    for i in range(0, len(X), bs):
+        x = X[i:i + bs].to(RT.device).float().div(255).unsqueeze(1)
+        if corrupt is not None: x = corrupt(x)
+        with torch.autocast(RT.dev_type, dtype=torch.float16, enabled=RT.amp):
+            lg = model(znorm(x))
+        out.append(F.softmax(lg.float(), 1).cpu())
+    return torch.cat(out).numpy()
+
+
+# ----------------------------------------------------------------------------- training
+def train_model(model, Xtr, ytr, Xva, yva, cfg):
+    dev = RT.device
+    model.to(dev); Xg, yg = Xtr.to(dev), ytr.to(dev); N = len(Xg)
+    loss_fn, sw = build_loss(cfg.strategy, ytr, cfg.ls); sw = None if sw is None else sw.to(dev)
+    is_dec = lambda n, p: p.ndim >= 2 and not any(k in n for k in ("pos", "cls")) and not n.endswith("emb.weight")
+    dec = [p for n, p in model.named_parameters() if is_dec(n, p)]
+    nod = [p for n, p in model.named_parameters() if not is_dec(n, p)]
+    opt = torch.optim.AdamW([{"params": dec, "weight_decay": cfg.wd}, {"params": nod, "weight_decay": 0.0}], lr=cfg.lr)
+    spe = max(1, N // cfg.bs); total, warm = spe * cfg.epochs, max(1, spe * cfg.warmup)
+    sch = torch.optim.lr_scheduler.LambdaLR(
+        opt, lambda t: min(1.0, (t + 1) / warm) * max(0.01, 0.5 * (1 + math.cos(math.pi * min(1.0, t / total)))))
+    scaler = torch.cuda.amp.GradScaler(enabled=RT.amp)
+    best, best_sd, bad, ep = -1.0, None, 0, 0
+    for ep in range(cfg.epochs):
+        model.train()
+        idx = torch.multinomial(sw, N, replacement=True) if sw is not None else torch.randperm(N, device=dev)
+        for i in range(0, N - cfg.bs + 1, cfg.bs):
+            b = idx[i:i + cfg.bs]
+            x = znorm(gpu_augment(Xg[b].float().div(255).unsqueeze(1)))
+            with torch.autocast(RT.dev_type, dtype=torch.float16, enabled=RT.amp):
+                lg = model(x)
+            loss = loss_fn(lg.float(), yg[b])
+            opt.zero_grad(set_to_none=True); scaler.scale(loss).backward(); scaler.unscale_(opt)
+            nn.utils.clip_grad_norm_(model.parameters(), 1.0); scaler.step(opt); scaler.update(); sch.step()
+        f1 = skm.f1_score(yva.numpy(), predict(model, Xva).argmax(1), average="macro")
+        if f1 > best:
+            best, bad = f1, 0; best_sd = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+        else:
+            bad += 1
+            if bad >= cfg.patience: break
+    model.load_state_dict(best_sd)
+    return model, best, ep + 1
+
+
+# ----------------------------------------------------------------------------- metrics
+def m_multi(y, p):
+    pr = p.argmax(1); lab = np.unique(y)
+    d = dict(acc=skm.accuracy_score(y, pr), bacc=skm.balanced_accuracy_score(y, pr),
+             f1=skm.f1_score(y, pr, average="macro", labels=lab), mcc=skm.matthews_corrcoef(y, pr))
+    try:
+        d["auc"] = skm.roc_auc_score(y, p, multi_class="ovr", average="macro") if len(lab) == C else np.nan
+    except Exception:
+        d["auc"] = np.nan
+    return d
+
+
+def m_bin(y, p):
+    """tumour-vs-no-tumour from 4-class probabilities: score = 1 - p(notumor)."""
+    s = 1 - p[:, NOTUMOR]; pr = (s > 0.5).astype(int)
+    tn, fp, fn, tp = skm.confusion_matrix(y, pr, labels=[0, 1]).ravel()
+    return dict(acc=skm.accuracy_score(y, pr), bacc=skm.balanced_accuracy_score(y, pr), f1=skm.f1_score(y, pr),
+                sens=tp / (tp + fn + 1e-9), spec=tn / (tn + fp + 1e-9),
+                auc=skm.roc_auc_score(y, s) if len(np.unique(y)) == 2 else np.nan)
+
+
+def _add(row, prefix, d):
+    row.update({f"{prefix}_{k}": float(v) for k, v in d.items()})
+
+
+def evaluate_all(model, D, cfg, Xte, yte, row, ext=True):
+    p = predict(model, Xte); y = yte.numpy()
+    _add(row, "test", m_multi(y, p)); _add(row, "testbin", m_bin((y != NOTUMOR).astype(int), p))
+    for c, r in enumerate(skm.recall_score(y, p.argmax(1), average=None, labels=range(C))):
+        row[f"rec_{CLASSES[c]}"] = float(r)
+    if ext:
+        for n, (X, yy, kind) in D["ext"].items():
+            pe = predict(model, X); yy = yy.numpy()
+            if kind == "multi":
+                _add(row, f"ext_{n}", m_multi(yy, pe)); yy = (yy != NOTUMOR).astype(int)
+            _add(row, f"ext_{n}_bin", m_bin(yy, pe))
+    if cfg.robust:
+        f1s = []
+        for n, fn in CORRUPTIONS.items():
+            torch.manual_seed(0)
+            f = skm.f1_score(y, predict(model, Xte, corrupt=fn).argmax(1), average="macro")
+            row[f"rob_{n}"] = f; f1s.append(f)
+        row["rob_mean"] = float(np.mean(f1s)); row["rob_drop"] = row["test_f1"] - row["rob_mean"]
+    return p
+
+
+# ----------------------------------------------------------------------------- experiment runner
+class Runner:
+    """Resumable experiment runner. Results are appended to <out>/results.csv after every run;
+    test probabilities of the source test set are saved to <out>/preds/ for paired statistical tests."""
+
+    def __init__(self, base=None):
+        self.base = base or CFG()
+        self.csv = f"{RT.out}/results.csv"
+        self.res = pd.read_csv(self.csv) if os.path.exists(self.csv) else pd.DataFrame()
+
+    def _done(self, name, seed, fold):
+        return len(self.res) > 0 and bool(((self.res.exp == name) & (self.res.seed == seed)
+                                           & (self.res.fold == (-1 if fold is None else fold))).any())
+
+    def _log(self, row):
+        self.res = pd.concat([self.res, pd.DataFrame([row])], ignore_index=True)
+        self.res.to_csv(self.csv, index=False)
+
+    def run(self, name, vw=None, seeds=None, fold=None, ext=True, **ov):
+        """vw=None -> baseline ViT ; vw=dict(method=pixel|hog|stats|hybrid|vqvae, K=..., topk=..., pca=..., tau=...) -> Visual ViT.
+        ov: any CFG field (strategy, patch, stride, prep, train_frac, imb, fuse, init, word_drop, robust, bs, ...)."""
+        cfg = CFG(**{**asdict(self.base), **ov})
+        if RT.quick: cfg.epochs = 2
+        seeds = seeds if seeds is not None else ((0,) if RT.quick else cfg.seeds)
+        D = datamod.get_data(cfg.prep, cfg.img); Xall, yall = D["tr"]; ya = yall.numpy()
+        for seed in seeds:
+            if self._done(name, seed, fold): continue
+            set_seed(seed)
+            if fold is None:
+                itr, iva = train_test_split(np.arange(len(ya)), test_size=cfg.val_frac, stratify=ya, random_state=seed)
+                Xte, yte = D["te"]
+            else:
+                pool, hold = list(StratifiedKFold(5, shuffle=True, random_state=0).split(np.zeros(len(ya)), ya))[fold]
+                itr, iva = train_test_split(pool, test_size=0.1, stratify=ya[pool], random_state=seed)
+                Xte, yte = Xall[hold], yall[hold]
+            itr = itr[subsample(ya[itr], cfg.train_frac, cfg.imb, seed)]
+            Xtr, ytr, Xva, yva = Xall[itr], yall[itr], Xall[iva], yall[iva]
+            t0 = time.time()
+            model = build_model(cfg, vw, Xtr, seed)
+            model, bf1, ep = train_model(model, Xtr, ytr, Xva, yva, cfg)
+            vwd = vw or {}
+            row = dict(exp=name, seed=seed, fold=-1 if fold is None else fold, val_f1=bf1, epochs=ep, n_train=len(itr),
+                       params=sum(p.numel() for p in model.parameters() if p.requires_grad),
+                       model="ViT" if vw is None else "VisualViT", method=vwd.get("method", "pixel_patch"),
+                       K=vwd.get("K", 0), topk=vwd.get("topk", 1), pca=vwd.get("pca", 64),
+                       **{k: v for k, v in asdict(cfg).items() if k in
+                          ("patch", "stride", "img", "strategy", "prep", "train_frac", "imb", "fuse", "init", "word_drop", "dim", "depth")})
+            p = evaluate_all(model, D, cfg, Xte, yte, row, ext=ext and fold is None)
+            row["time_s"] = time.time() - t0
+            self._log(row)
+            if fold is None: np.save(f"{RT.out}/preds/{name}_s{seed}.npy", p)
+            print(f"[{name} s{seed}] val_f1={bf1:.4f} test_f1={row['test_f1']:.4f} ep={ep} {row['time_s'] / 60:.1f}min")
+            del model; torch.cuda.empty_cache()
+
+    def run_stage(self, specs, seeds=None, fold=None):
+        for sp in specs:
+            self.run(sp["name"], vw=sp["vw"], seeds=seeds, fold=fold, **sp["ov"])
